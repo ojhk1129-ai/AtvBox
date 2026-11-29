@@ -590,6 +590,17 @@ final class ADBConnection: @unchecked Sendable {
         return String(decoding: out, as: UTF8.self)
     }
 
+    /// 把文字发到电视上：在电视上先点开要输入的地方（比如搜索框），再发。
+    /// 走 `input text`：空格写成 %s，% 写成 %%，再用单引号包起来防 shell 解释。
+    /// 英文、数字、符号一般都能发；中文要看电视输入法支不支持。
+    func sendText(_ text: String) async throws -> String {
+        let escaped = text
+            .replacingOccurrences(of: "%", with: "%%")
+            .replacingOccurrences(of: " ", with: "%s")
+            .replacingOccurrences(of: "'", with: "'\\''")
+        return try await shell("input text '\(escaped)'")
+    }
+
     /// 列出盒子里第三方安装的应用包名。
     func listApps() async throws -> [String] {
         let out = try await shell("pm list packages -3")
