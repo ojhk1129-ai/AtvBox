@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 
 /// 设备详情：连接状态、装 APK、应用列表、打开/卸载、重启、截图。
 struct DeviceDetailView: View {
@@ -17,7 +16,6 @@ struct DeviceDetailView: View {
     @State private var apps: [InstalledApp] = []
     @State private var isLoadingApps = false
 
-    @State private var showingFileImporter = false
     @State private var installProgress = ""
     @State private var isInstalling = false
     @State private var installResult = ""
@@ -26,6 +24,8 @@ struct DeviceDetailView: View {
     @State private var appToUninstall: InstalledApp?
     @State private var showingUninstallConfirm = false
     @State private var isSavingScreenshot = false
+    @State private var textToSend = ""
+    @State private var isSendingText = false
     @State private var notice = ""
     @State private var showingNotice = false
 
@@ -69,7 +69,7 @@ struct DeviceDetailView: View {
 
             // 操作
             Section("操作") {
-                Button(action: { showingFileImporter = true }) {
+                Button(action: pickAPKFile) {
                     Label("安装 APK", systemImage: "square.and.arrow.down")
                 }
                 .disabled(!isConnected || isInstalling)
@@ -96,6 +96,20 @@ struct DeviceDetailView: View {
                     Label("刷新应用列表", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .disabled(!isConnected || isLoadingApps)
+            }
+
+            // 发送文字到电视
+            Section("发送文字到电视") {
+                HStack {
+                    TextField("输入要发到电视上的文字", text: $textToSend)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button("发送") { sendTextToTV() }
+                        .disabled(!isConnected || textToSend.isEmpty || isSendingText)
+                }
+                Text("先在电视上点开要输入的地方（比如搜索框），再点发送。英文、数字一般都能发；中文要看电视输入法支不支持。")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
             }
 
             // 已装应用
@@ -148,20 +162,6 @@ struct DeviceDetailView: View {
                 } else if !isConnecting {
                     Button("重连") { connect() }
                 }
-            }
-        }
-        .fileImporter(
-            isPresented: $showingFileImporter,
-            allowedContentTypes: [UTType(filenameExtension: "apk") ?? .data],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    installAPK(from: url)
-                }
-            case .failure(let error):
-                showNotice("选择文件失败：\(error.localizedDescription)")
             }
         }
         .alert("安装结果", isPresented: $showingInstallResult) {
@@ -282,41 +282,63 @@ struct DeviceDetailView: View {
         }
     }
 
+    // MARK: - 发送文字
+
+    private func sendTextToTV() {
+        guard let conn = connection else { return }
+        let text = textToSend
+        guard !text.isEmpty else { return }
+        isSendingText = true
+        Task {
+            do {
+                _ = try await conn.sendText(text)
+                await MainActor.run {
+                    isSendingText = false
+                    textToSend = ""
+                    showNotice("已发送到电视")
+                }
+            } catch {
+                await MainActor.run {
+                    isSendingText = false
+                    showNotice("发送失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     // MARK: - 安装 APK
+
+    private func pickAPKFile() {
+        DocumentPickerBridge.pickAPK { result in
+            switch result {
+            case .success(let url):
+                installAPK(from: url)
+            case .failure(let error):
+                // 用户取消不提示，其他错误提示一下。
+                if let pickerError = error as? DocumentPickerError,
+                   pickerError == .cancelled {
+                    return
+                }
+                showNotice("选择文件失败：\(error.localizedDescription)")
+            }
+        }
+    }
 
     private func installAPK(from url: URL) {
         guard let conn = connection else { return }
         isInstalling = true
-        installProgress = "正在准备文件…"
+        installProgress = "正在上传到盒子…"
+        // DocumentPickerBridge 用 asCopy: true，url 已是沙盒 tmp 里的副本，
+        // 直接读，不用安全作用域。
         Task {
-            // 文件选择器给的是沙盒外 URL，先复制到临时目录再传。
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent(url.lastPathComponent)
             do {
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                if FileManager.default.fileExists(atPath: tempURL.path) {
-                    try FileManager.default.removeItem(at: tempURL)
-                }
-                try FileManager.default.copyItem(at: url, to: tempURL)
-            } catch {
-                await MainActor.run {
-                    isInstalling = false
-                    installResult = "读取文件失败：\(error.localizedDescription)"
-                    showingInstallResult = true
-                }
-                return
-            }
-
-            await MainActor.run { installProgress = "正在上传到盒子…" }
-            do {
-                let out = try await conn.install(apkURL: tempURL)
+                let out = try await conn.install(apkURL: url)
                 await MainActor.run {
                     isInstalling = false
                     installResult = "安装成功 ✅\n\(out)"
                     showingInstallResult = true
                 }
-                try? FileManager.default.removeItem(at: tempURL)
+                try? FileManager.default.removeItem(at: url)
                 await refreshApps()
             } catch {
                 await MainActor.run {
@@ -324,7 +346,7 @@ struct DeviceDetailView: View {
                     installResult = "安装失败 ❌\n\(error.localizedDescription)"
                     showingInstallResult = true
                 }
-                try? FileManager.default.removeItem(at: tempURL)
+                try? FileManager.default.removeItem(at: url)
             }
         }
     }
