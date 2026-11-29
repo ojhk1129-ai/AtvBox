@@ -15,6 +15,7 @@ targets:
         PRODUCT_NAME: AtvBox
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: true
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_CFBundleDisplayName: AtvBox
         INFOPLIST_KEY_LSRequiresIPhoneOS: true
