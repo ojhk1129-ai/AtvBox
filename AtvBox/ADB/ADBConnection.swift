@@ -62,11 +62,12 @@ final class ADBStream: @unchecked Sendable {
         self.connection = connection
     }
 
-    /// 发数据：按 maxData 切块，每块等 OKAY 回执。
+    /// 发数据：按对方协商的包大小切块，每块等 OKAY 回执。
     func write(_ data: Data) async throws {
+        let maxChunk = Int(min(ADB.maxData, connection?.peerMaxData ?? ADB.maxData))
         var offset = 0
         while offset < data.count {
-            let n = min(Int(ADB.maxData), data.count - offset)
+            let n = min(maxChunk, data.count - offset)
             let chunk = Data(data[offset..<(offset + n)])
             guard let conn = connection else { throw ADBError.notConnected }
             try await conn.sendMessage(ADBMessage(
@@ -218,6 +219,9 @@ final class ADBConnection: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return _deviceModel
     }
+    /// 盒子在 CNXN 里报的单包最大长度（arg1）。老盒子一般是 4096，
+    /// 发 WRTE 不能超过它，不然盒子直接关流。
+    var peerMaxData: UInt32 = ADB.maxData
     private var _isConnected = false
     var isConnected: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -310,6 +314,7 @@ final class ADBConnection: @unchecked Sendable {
             let msg = try await readMessage()
             switch msg.command {
             case ADB.aCnxn:
+                if msg.arg1 != 0 { peerMaxData = msg.arg1 }
                 parseBanner(msg.data)
                 return
             case ADB.aAuth where msg.arg0 == ADB.authToken:
@@ -683,8 +688,11 @@ final class ADBConnection: @unchecked Sendable {
         let data = try Data(contentsOf: localURL)
         let stream = try await open("sync:")
         do {
-            // SEND：内容 = 路径 + 模式（0100644）。
-            let sendPayload = Data(remotePath.utf8) + le32(0o100644)
+            // SEND：内容是“路径,十进制权限”（AOSP SYNC.TXT：路径和权限
+            // 用最后一个逗号隔开，权限是十进制的完整 mode，如 0100644=33188）。
+            // 以前发的是路径 + 4 字节二进制 mode、没有逗号，盒子解析失败
+            // 直接关流，后面读写就报“流已关闭”。
+            let sendPayload = Data("\(remotePath),33188".utf8)
             try await stream.write(syncMessage(id: "SEND", payload: sendPayload))
             // DATA：分块传。
             var offset = 0
