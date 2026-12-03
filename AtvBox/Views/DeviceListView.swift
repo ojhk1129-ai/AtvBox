@@ -123,7 +123,7 @@ struct DeviceListView: View {
             .alert("关于 AtvBox", isPresented: $showingAbout) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("AtvBox 是一款免费开源的工具：手机通过 ADB（WiFi）连接安卓电视或电视盒子，安装 APK、管理应用、截图。\n\n使用前请在盒子上开启 ADB 调试，并确保手机和盒子在同一个 WiFi 下。")
+                Text("AtvBox 是一款免费开源的工具：手机通过 ADB（WiFi）连接安卓电视或电视盒子，安装 APK、扫码传文字、发送文字到电视。\n\n使用前请在盒子上开启 ADB 调试，并确保手机和盒子在同一个 WiFi 下。")
             }
             .alert("清空已保存的设备？", isPresented: $showingClearConfirm) {
                 Button("取消", role: .cancel) {}

@@ -1,7 +1,9 @@
+import Combine
 import SwiftUI
 import UIKit
 
-/// 设备详情：连接状态、装 APK、应用列表、打开/卸载、重启、截图。
+/// 设备详情：连接状态（断线自动重连）、装 APK（选文件，带百分比）、
+/// 扫一扫（扫电视上的二维码，打开传文字页面）、发送文字到电视、重启盒子。
 struct DeviceDetailView: View {
     let device: TVDevice
 
@@ -13,17 +15,22 @@ struct DeviceDetailView: View {
     @State private var isConnecting = true
     @State private var errorMessage: String?
 
-    @State private var apps: [InstalledApp] = []
-    @State private var isLoadingApps = false
+    /// 连上过一次（用来区分“从来没连上”和“连上后断了”，只有后者才自动重连）。
+    @State private var wasConnected = false
+    /// 用户主动点的“断开”/离开页面：不断线重连。
+    @State private var userDisconnected = false
+    @State private var reconnectAttempts = 0
+    private let maxReconnectAttempts = 5
 
+    @State private var installPercent: Double?
     @State private var installProgress = ""
     @State private var isInstalling = false
     @State private var installResult = ""
     @State private var showingInstallResult = false
+    @State private var showingScanner = false
+    @State private var scannedURL: URL?
+    @State private var showingWebView = false
 
-    @State private var appToUninstall: InstalledApp?
-    @State private var showingUninstallConfirm = false
-    @State private var isSavingScreenshot = false
     @State private var textToSend = ""
     @State private var isSendingText = false
     @State private var notice = ""
@@ -74,28 +81,27 @@ struct DeviceDetailView: View {
                 }
                 .disabled(!isConnected || isInstalling)
 
+                Button(action: { showingScanner = true }) {
+                    Label("扫一扫", systemImage: "qrcode.viewfinder")
+                }
+                .disabled(!isConnected || isInstalling)
+
                 if isInstalling {
-                    HStack {
-                        ProgressView()
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let percent = installPercent {
+                            ProgressView(value: percent)
+                        } else {
+                            ProgressView()
+                        }
                         Text(installProgress.isEmpty ? "正在处理…" : installProgress)
                             .foregroundColor(.secondary)
                     }
                 }
 
-                Button(action: takeScreenshot) {
-                    Label("电视截图", systemImage: "camera")
-                }
-                .disabled(!isConnected || isSavingScreenshot)
-
                 Button(action: rebootBox) {
                     Label("重启盒子", systemImage: "arrow.clockwise")
                 }
                 .disabled(!isConnected)
-
-                Button(action: refreshAppsAction) {
-                    Label("刷新应用列表", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .disabled(!isConnected || isLoadingApps)
             }
 
             // 发送文字到电视
@@ -112,43 +118,8 @@ struct DeviceDetailView: View {
                     .foregroundColor(.secondary)
             }
 
-            // 已装应用
-            Section("已装应用（第三方）") {
-                if isLoadingApps {
-                    HStack {
-                        ProgressView()
-                        Text("正在读取…")
-                            .foregroundColor(.secondary)
-                    }
-                } else if apps.isEmpty {
-                    Text("没有找到第三方应用。")
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(apps) { app in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.displayName)
-                                    .font(.subheadline)
-                                    .lineLimit(2)
-                            }
-                            Spacer()
-                            Button("打开") { launchApp(app) }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            Button("卸载") {
-                                appToUninstall = app
-                                showingUninstallConfirm = true
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .tint(.red)
-                        }
-                    }
-                }
-            }
-
             Section {
-                Text("第一次连接时，电视上会弹出“允许 USB 调试吗？”的窗口，请在电视上点“允许”。之后再连就不用点了。")
+                Text("第一次连接时，电视上会弹出“允许 USB 调试吗？”的窗口，请在电视上点“允许”。之后再连就不用点了（重装 App 会换钥匙，要再点一次）。\n\n扫一扫：电视上显示二维码时（比如传文字页面），扫一下就打开那个页面，粘贴文字点发送，中文也能发到电视上。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -169,20 +140,28 @@ struct DeviceDetailView: View {
         } message: {
             Text(installResult)
         }
-        .alert("卸载应用？", isPresented: $showingUninstallConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("卸载", role: .destructive) {
-                if let app = appToUninstall {
-                    uninstallApp(app)
-                }
-            }
-        } message: {
-            Text("确定要从盒子上卸载 \(appToUninstall?.displayName ?? "") 吗？")
-        }
         .alert("提示", isPresented: $showingNotice) {
             Button("知道了", role: .cancel) {}
         } message: {
             Text(notice)
+        }
+        .sheet(isPresented: $showingScanner) {
+            QRScannerView(
+                onFound: { code in
+                    showingScanner = false
+                    handleScannedLink(code)
+                },
+                onCancel: { showingScanner = false }
+            )
+        }
+        .sheet(isPresented: $showingWebView) {
+            if let url = scannedURL {
+                SafariView(url: url)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: ADBConnection.didDisconnectNotification)) { _ in
+            handleDisconnect()
         }
         .onAppear {
             connect()
@@ -192,13 +171,14 @@ struct DeviceDetailView: View {
         }
     }
 
-    // MARK: - 连接
+    // MARK: - 连接与自动重连
 
-    private func connect() {
+    private func connect(reconnecting: Bool = false) {
         isConnecting = true
         isConnected = false
+        userDisconnected = false
         errorMessage = nil
-        statusText = "正在连接…"
+        statusText = reconnecting ? "连接断了，正在重连…" : "正在连接…"
         let conn = ADBConnection(host: device.host)
         connection = conn
         Task {
@@ -207,10 +187,11 @@ struct DeviceDetailView: View {
                 await MainActor.run {
                     isConnected = true
                     isConnecting = false
+                    wasConnected = true
+                    reconnectAttempts = 0
                     statusText = "已连接到 \(conn.deviceName)"
                     store.markConnected(device)
                 }
-                await refreshApps()
             } catch {
                 await MainActor.run {
                     isConnected = false
@@ -222,62 +203,31 @@ struct DeviceDetailView: View {
     }
 
     private func disconnect() {
+        userDisconnected = true
         connection?.disconnect()
         connection = nil
         isConnected = false
         isConnecting = false
     }
 
-    // MARK: - 应用列表
-
-    private func refreshApps() async {
-        guard let conn = connection, isConnected else { return }
-        await MainActor.run { isLoadingApps = true }
-        do {
-            let packages = try await conn.listApps()
-            await MainActor.run {
-                apps = packages.map { InstalledApp(packageName: $0, label: nil) }
-                isLoadingApps = false
-            }
-        } catch {
-            await MainActor.run {
-                isLoadingApps = false
-                errorMessage = error.localizedDescription
-            }
+    /// 连接断开的通知：只有“连上过、不是主动断开”才自动重连，
+    /// 最多 5 次，每次隔 2 秒；5 次都失败就停下来让用户点重连。
+    private func handleDisconnect() {
+        guard wasConnected, !userDisconnected else { return }
+        guard reconnectAttempts < maxReconnectAttempts else {
+            isConnected = false
+            isConnecting = false
+            errorMessage = "连接已断开，请点重连"
+            return
         }
-    }
-
-    private func refreshAppsAction() {
-        Task { await refreshApps() }
-    }
-
-    private func launchApp(_ app: InstalledApp) {
-        guard let conn = connection else { return }
+        reconnectAttempts += 1
+        isConnecting = true
+        statusText = "连接断了，正在重连…"
         Task {
-            do {
-                try await conn.launch(package: app.packageName)
-                await MainActor.run { showNotice("已在电视上打开 \(app.displayName)") }
-            } catch {
-                await MainActor.run { showNotice("打开失败：\(error.localizedDescription)") }
-            }
-        }
-    }
-
-    private func uninstallApp(_ app: InstalledApp) {
-        guard let conn = connection else { return }
-        Task {
-            do {
-                let out = try await conn.uninstall(package: app.packageName)
-                await MainActor.run {
-                    if out.contains("Success") {
-                        apps.removeAll { $0.packageName == app.packageName }
-                        showNotice("已卸载 \(app.displayName)")
-                    } else {
-                        showNotice("卸载失败：\(out)")
-                    }
-                }
-            } catch {
-                await MainActor.run { showNotice("卸载失败：\(error.localizedDescription)") }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                guard !userDisconnected, !isConnected else { return }
+                connect(reconnecting: true)
             }
         }
     }
@@ -306,7 +256,7 @@ struct DeviceDetailView: View {
         }
     }
 
-    // MARK: - 安装 APK
+    // MARK: - 安装 APK（选文件）
 
     private func pickAPKFile() {
         DocumentPickerBridge.pickAPK { result in
@@ -327,55 +277,55 @@ struct DeviceDetailView: View {
     private func installAPK(from url: URL) {
         guard let conn = connection else { return }
         isInstalling = true
-        installProgress = "正在上传到盒子…"
-        // DocumentPickerBridge 用 asCopy: true，url 已是沙盒 tmp 里的副本，
-        // 直接读，不用安全作用域。
-        Task {
-            do {
-                let out = try await conn.install(apkURL: url)
-                await MainActor.run {
-                    isInstalling = false
-                    installResult = "安装成功 ✅\n\(out)"
-                    showingInstallResult = true
-                }
-                try? FileManager.default.removeItem(at: url)
-                await refreshApps()
-            } catch {
-                await MainActor.run {
-                    isInstalling = false
-                    installResult = "安装失败 ❌\n\(error.localizedDescription)"
-                    showingInstallResult = true
-                }
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
+        installPercent = 0
+        installProgress = "正在上传 0%"
+        Task { await performInstall(fileURL: url, connection: conn) }
     }
 
-    // MARK: - 截图与重启
-
-    private func takeScreenshot() {
-        guard let conn = connection else { return }
-        isSavingScreenshot = true
-        Task {
-            do {
-                let png = try await conn.screenshot()
-                await MainActor.run {
-                    if let image = UIImage(data: png) {
-                        UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
-                        showNotice("截图已保存到相册")
-                    } else {
-                        showNotice("截图失败：图片数据不对")
-                    }
-                    isSavingScreenshot = false
-                }
-            } catch {
-                await MainActor.run {
-                    isSavingScreenshot = false
-                    showNotice("截图失败：\(error.localizedDescription)")
+    /// 真正跑安装：上传带百分比，传完 pm install，完事删临时文件。
+    private func performInstall(fileURL: URL, connection conn: ADBConnection) async {
+        do {
+            let out = try await conn.install(apkURL: fileURL) { p in
+                Task { @MainActor in
+                    installPercent = p
+                    installProgress = p >= 1.0 ? "正在安装…" : "正在上传 \(Int(p * 100))%"
                 }
             }
+            await MainActor.run {
+                isInstalling = false
+                installPercent = nil
+                installResult = "安装成功 ✅\n\(out)"
+                showingInstallResult = true
+            }
+        } catch {
+            await MainActor.run {
+                isInstalling = false
+                installPercent = nil
+                installResult = "安装失败 ❌\n\(error.localizedDescription)"
+                showingInstallResult = true
+            }
         }
+        try? FileManager.default.removeItem(at: fileURL)
     }
+
+    // MARK: - 扫一扫（扫电视上的二维码，打开传文字页面）
+
+    /// 扫到的码就是电视上显示的那个上传页面的链接（比如 http://10.0.2.15:9978/），
+    /// 直接在 App 里打开，粘贴文字点发送就行，中文也能发。
+    /// 注意：不是扫 APK 下载链接——之前理解错了，已改掉。
+    private func handleScannedLink(_ code: String) {
+        let link = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: link),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            showNotice("这个二维码里不是链接")
+            return
+        }
+        scannedURL = url
+        showingWebView = true
+    }
+
+    // MARK: - 重启
 
     private func rebootBox() {
         guard let conn = connection else { return }
