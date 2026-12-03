@@ -22,4 +22,4 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone:
           - UIInterfaceOrientationPortrait
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "需要访问局域网以连接电视盒子"
-        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "保存电视截图到相册"
+        INFOPLIST_KEY_NSCameraUsageDescription: "扫二维码安装 APK"
