@@ -396,6 +396,11 @@ final class ADBConnection: @unchecked Sendable {
 
     private var cleanupDone = false
 
+    /// 连接断开时发的通知（盒子断了、手机切后台断了都会发），
+    /// 详情页收到后自动重连。主动点“断开”时页面会先立 flag，
+    /// 靠 wasConnected / userDisconnected 区分，不会误重连。
+    static let didDisconnectNotification = Notification.Name("ADBConnectionDidDisconnect")
+
     private func connectionClosed(error: Error) {
         lock.lock()
         guard !cleanupDone else { lock.unlock(); return }
@@ -409,6 +414,7 @@ final class ADBConnection: @unchecked Sendable {
         for w in waiters { w.continuation.resume(throwing: error) }
         for (_, cont) in opens { cont.resume(throwing: error) }
         for (_, stream) in allStreams { stream.closeStream() }
+        NotificationCenter.default.post(name: Self.didDisconnectNotification, object: self)
     }
 
     private func readExactly(_ count: Int) async throws -> Data {
@@ -617,10 +623,11 @@ final class ADBConnection: @unchecked Sendable {
     }
 
     /// 安装 APK：先传到盒子 /data/local/tmp/，再 pm install。
-    func install(apkURL: URL) async throws -> String {
+    /// progress：上传进度 0...1（传完后装包那步不计在内）。
+    func install(apkURL: URL, progress: ((Double) -> Void)? = nil) async throws -> String {
         let fileName = apkURL.lastPathComponent
         let remotePath = "/data/local/tmp/\(fileName)"
-        try await push(localURL: apkURL, remotePath: remotePath)
+        try await push(localURL: apkURL, remotePath: remotePath, progress: progress)
         let out = try await shell("pm install -r \(remotePath)")
         _ = try? await shell("rm \(remotePath)")
         guard out.contains("Success") else {
@@ -683,8 +690,8 @@ final class ADBConnection: @unchecked Sendable {
         return (id, String(decoding: payload, as: UTF8.self))
     }
 
-    /// 把本地文件推到盒子上。
-    private func push(localURL: URL, remotePath: String) async throws {
+    /// 把本地文件推到盒子上。progress：已传比例 0...1。
+    private func push(localURL: URL, remotePath: String, progress: ((Double) -> Void)? = nil) async throws {
         let data = try Data(contentsOf: localURL)
         let stream = try await open("sync:")
         do {
@@ -700,6 +707,7 @@ final class ADBConnection: @unchecked Sendable {
                 let end = min(offset + 65536, data.count)
                 try await stream.write(syncMessage(id: "DATA", payload: data[offset..<end]))
                 offset = end
+                progress?(Double(offset) / Double(data.count))
             }
             // DONE：内容 = 文件总大小。
             try await stream.write(syncMessage(id: "DONE", payload: le32(UInt32(data.count))))
