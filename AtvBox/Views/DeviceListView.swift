@@ -9,6 +9,9 @@ struct DeviceListView: View {
     @State private var isScanning = false
     @State private var segment = 0 // 0 全部，1 已保存
     @State private var didInitialScan = false
+    /// 打开 App 就直接进上次连过的盒子（只自动进一次，回来后不再跳）。
+    @State private var autoOpenedLast = false
+    @State private var autoOpenLast = false
 
     @State private var showingAddIP = false
     @State private var manualIP = ""
@@ -123,7 +126,7 @@ struct DeviceListView: View {
             .alert("关于 AtvBox", isPresented: $showingAbout) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("AtvBox 是一款免费开源的工具：手机通过 ADB（WiFi）连接安卓电视或电视盒子，安装 APK、扫码传文字、发送文字到电视。\n\n使用前请在盒子上开启 ADB 调试，并确保手机和盒子在同一个 WiFi 下。")
+                Text("AtvBox 是一款免费开源的工具：手机通过 ADB（WiFi）连接安卓电视或电视盒子，安装 APK、扫码传文字、发送文字到电视、电视遥控器。\n\n使用前请在盒子上开启 ADB 调试，并确保手机和盒子在同一个 WiFi 下。")
             }
             .alert("清空已保存的设备？", isPresented: $showingClearConfirm) {
                 Button("取消", role: .cancel) {}
@@ -137,7 +140,25 @@ struct DeviceListView: View {
                     didInitialScan = true
                     startScan()
                 }
+                // 打开 App 就直接进上次连过的盒子、自动连上，不用再点一下。
+                if !autoOpenedLast {
+                    autoOpenedLast = true
+                    if store.lastConnectedDevice != nil {
+                        autoOpenLast = true
+                    }
+                }
             }
+            // 自动进上次盒子的隐藏跳转。
+            .background(
+                Group {
+                    if let last = store.lastConnectedDevice {
+                        NavigationLink(
+                            destination: DeviceDetailView(device: last),
+                            isActive: $autoOpenLast
+                        ) { EmptyView() }
+                    }
+                }
+            )
         }
     }
 

@@ -28,8 +28,7 @@ struct DeviceDetailView: View {
     @State private var installResult = ""
     @State private var showingInstallResult = false
     @State private var showingScanner = false
-    @State private var scannedURL: URL?
-    @State private var showingWebView = false
+    @State private var showingRemote = false
 
     @State private var textToSend = ""
     @State private var isSendingText = false
@@ -119,7 +118,7 @@ struct DeviceDetailView: View {
             }
 
             Section {
-                Text("第一次连接时，电视上会弹出“允许 USB 调试吗？”的窗口，请在电视上点“允许”。之后再连就不用点了（重装 App 会换钥匙，要再点一次）。\n\n扫一扫：电视上显示二维码时（比如传文字页面），扫一下就打开那个页面，粘贴文字点发送，中文也能发到电视上。")
+                Text("第一次连接时，电视上会弹出“允许 USB 调试吗？”的窗口，请在电视上点“允许”。之后再连就不用点了（重装 App 会换钥匙，要再点一次）。打开 App 会自动连上次的盒子。\n\n扫一扫：电视上显示二维码时（比如传文字页面），扫一下就在系统浏览器里打开那个页面，粘贴文字点发送，中文也能发到电视上。右上角的电视图标是遥控器，拉出来就能用。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -127,7 +126,11 @@ struct DeviceDetailView: View {
         .navigationTitle(device.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button(action: { withAnimation { showingRemote = true } }) {
+                    Image(systemName: "tv")
+                }
+                .disabled(!isConnected)
                 if isConnected {
                     Button("断开") { disconnect() }
                 } else if !isConnecting {
@@ -154,11 +157,29 @@ struct DeviceDetailView: View {
                 onCancel: { showingScanner = false }
             )
         }
-        .sheet(isPresented: $showingWebView) {
-            if let url = scannedURL {
-                SafariView(url: url)
+        // 遥控器：从右上角拉出来的侧边面板，点外面或往右拉就收回去。
+        .overlay(alignment: .trailing) {
+            if showingRemote {
+                ZStack(alignment: .trailing) {
+                    Color.black.opacity(0.3)
+                        .ignoresSafeArea()
+                        .onTapGesture { withAnimation { showingRemote = false } }
+                    RemoteControlView(connection: connection) {
+                        withAnimation { showingRemote = false }
+                    }
+                    .transition(.move(edge: .trailing))
+                    .gesture(
+                        DragGesture()
+                            .onEnded { value in
+                                if value.translation.width > 80 {
+                                    withAnimation { showingRemote = false }
+                                }
+                            }
+                    )
+                }
             }
         }
+        .animation(.easeInOut(duration: 0.25), value: showingRemote)
         .onReceive(NotificationCenter.default.publisher(
             for: ADBConnection.didDisconnectNotification)) { _ in
             handleDisconnect()
@@ -311,7 +332,7 @@ struct DeviceDetailView: View {
     // MARK: - 扫一扫（扫电视上的二维码，打开传文字页面）
 
     /// 扫到的码就是电视上显示的那个上传页面的链接（比如 http://10.0.2.15:9978/），
-    /// 直接在 App 里打开，粘贴文字点发送就行，中文也能发。
+    /// 直接用系统浏览器打开，粘贴文字点发送就行，中文也能发。
     /// 注意：不是扫 APK 下载链接——之前理解错了，已改掉。
     private func handleScannedLink(_ code: String) {
         let link = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -321,8 +342,11 @@ struct DeviceDetailView: View {
             showNotice("这个二维码里不是链接")
             return
         }
-        scannedURL = url
-        showingWebView = true
+        UIApplication.shared.open(url, options: [:]) { ok in
+            if !ok {
+                showNotice("打不开这个链接")
+            }
+        }
     }
 
     // MARK: - 重启
