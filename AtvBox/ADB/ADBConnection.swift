@@ -592,12 +592,34 @@ final class ADBConnection: @unchecked Sendable {
     // MARK: - 高层操作
 
     /// 在盒子上执行一条 shell 命令，返回全部输出。
-    func shell(_ command: String) async throws -> String {
+    /// 有的盒子执行完迟迟不关流（比如 pm install 装完也不回），
+    /// 光等关流会一直卡住，所以：
+    /// - stopWhen：输出一满足条件就停，不等盒子关流；
+    /// - timeout：超过时间还没完就自己关流，返回已收到的输出。
+    func shell(_ command: String, timeout: TimeInterval = 30, stopWhen: ((String) -> Bool)? = nil) async throws -> String {
         let stream = try await open("shell:\(command)")
         var out = Data()
-        while let chunk = try await stream.readChunk() {
-            out.append(chunk)
+        do {
+            out = try await withTimeout(seconds: timeout) {
+                var collected = Data()
+                while let chunk = try await stream.readChunk() {
+                    collected.append(chunk)
+                    if let stop = stopWhen, stop(String(decoding: collected, as: UTF8.self)) {
+                        break
+                    }
+                }
+                return collected
+            }
+        } catch {
+            // 超时：不等盒子关流了；其它错误（流断了等）照常抛出去。
+            if case ADBError.timeout = error {
+                // fall through：自己关流，返回已收到的输出（超时时为空）。
+            } else {
+                try? await stream.close()
+                throw error
+            }
         }
+        try? await stream.close()
         return String(decoding: out, as: UTF8.self)
     }
 
@@ -609,7 +631,14 @@ final class ADBConnection: @unchecked Sendable {
             .replacingOccurrences(of: "%", with: "%%")
             .replacingOccurrences(of: " ", with: "%s")
             .replacingOccurrences(of: "'", with: "'\\''")
-        return try await shell("input text '\(escaped)'")
+        return try await shell("input text '\(escaped)'", timeout: 10)
+    }
+
+    /// 按一下遥控器按键（方向、确定、返回、主页、菜单、音量、电源）。
+    /// Android keyevent 码：上 19、下 20、左 21、右 22、确定 23、
+    /// 返回 4、主页 3、菜单 82、音量+ 24、音量- 25、静音 164、电源 26。
+    func sendKeyEvent(_ code: Int) async throws {
+        _ = try await shell("input keyevent \(code)", timeout: 10)
     }
 
     /// 列出盒子里第三方安装的应用包名。
@@ -624,14 +653,22 @@ final class ADBConnection: @unchecked Sendable {
 
     /// 安装 APK：先传到盒子 /data/local/tmp/，再 pm install。
     /// progress：上传进度 0...1（传完后装包那步不计在内）。
+    /// pm install 一回 "Success"/"Failure" 就停，不等盒子关流
+    /// （有的盒子装完迟迟不关流，手机会一直卡在“正在安装…”）；
+    /// 180 秒还没回音就当超时，电视上可能已经装好了。
     func install(apkURL: URL, progress: ((Double) -> Void)? = nil) async throws -> String {
         let fileName = apkURL.lastPathComponent
         let remotePath = "/data/local/tmp/\(fileName)"
         try await push(localURL: apkURL, remotePath: remotePath, progress: progress)
-        let out = try await shell("pm install -r \(remotePath)")
-        _ = try? await shell("rm \(remotePath)")
+        let out = try await shell("pm install -r \(remotePath)", timeout: 180) {
+            $0.contains("Success") || $0.contains("Failure")
+        }
+        _ = try? await shell("rm \(remotePath)", timeout: 10)
         guard out.contains("Success") else {
-            throw ADBError.installFailed(out.trimmingCharacters(in: .whitespacesAndNewlines))
+            if out.contains("Failure") {
+                throw ADBError.installFailed(out.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            throw ADBError.installFailed("电视上可能已经装好了，但手机没收到安装完成的回执，请在电视上检查一下")
         }
         return out
     }
@@ -648,7 +685,7 @@ final class ADBConnection: @unchecked Sendable {
 
     /// 重启盒子。
     func reboot() async throws {
-        _ = try await shell("reboot")
+        _ = try await shell("reboot", timeout: 10)
     }
 
     /// 电视截图，返回 PNG 数据。
