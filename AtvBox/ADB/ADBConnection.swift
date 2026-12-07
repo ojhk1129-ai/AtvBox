@@ -45,6 +45,20 @@ func withTimeout<T>(seconds: TimeInterval, operation: @Sendable @escaping () asy
     }
 }
 
+/// 线程安全的输出收集盒：shell 的读任务和超时任务都要碰它，
+/// 读任务往里加，超时后主流程从里面取已经收到的输出。
+final class CollectedData: @unchecked Sendable {
+    private var data = Data()
+    private let lock = NSLock()
+    func append(_ chunk: Data) {
+        lock.lock(); data.append(chunk); lock.unlock()
+    }
+    var string: String {
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
 /// 一条 ADB 流（对应一个 OPEN 出去的通道，如 shell: 或 sync:）。
 /// 数据按 maxData 切块发 WRTE，每块等对方 OKAY 回执再发下一块。
 final class ADBStream: @unchecked Sendable {
@@ -62,24 +76,44 @@ final class ADBStream: @unchecked Sendable {
         self.connection = connection
     }
 
-    /// 发数据：按对方协商的包大小切块，每块等 OKAY 回执。
+    /// 发数据：按对方协商的包大小切块发，最多 8 块不等回执一起发，
+    /// 再补等回执——以前一块一等，一个来回才发一块，传大 APK 很慢。
+    /// 注意 OKAY 可能比等它的任务先到，所以收到的回执要数着
+    /// （pendingAcks），不能像以前那样没人等就直接丢掉。
     func write(_ data: Data) async throws {
         let maxChunk = Int(min(ADB.maxData, connection?.peerMaxData ?? ADB.maxData))
+        let window = 8
         var offset = 0
+        var inFlight = 0
         while offset < data.count {
             let n = min(maxChunk, data.count - offset)
             let chunk = Data(data[offset..<(offset + n)])
             guard let conn = connection else { throw ADBError.notConnected }
             try await conn.sendMessage(ADBMessage(
                 command: ADB.aWrte, arg0: localId, arg1: remoteId, data: chunk))
-            try await waitAck()
+            inFlight += 1
             offset += n
+            if inFlight >= window {
+                try await waitAck()
+                inFlight -= 1
+            }
+        }
+        while inFlight > 0 {
+            try await waitAck()
+            inFlight -= 1
         }
     }
+
+    private var pendingAcks = 0
 
     private func waitAck() async throws {
         lock.lock()
         if isClosed { lock.unlock(); throw ADBError.streamFailed("流已关闭") }
+        if pendingAcks > 0 {
+            pendingAcks -= 1
+            lock.unlock()
+            return
+        }
         lock.unlock()
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             lock.lock()
@@ -88,18 +122,28 @@ final class ADBStream: @unchecked Sendable {
                 cont.resume(throwing: ADBError.streamFailed("流已关闭"))
                 return
             }
+            if pendingAcks > 0 {
+                pendingAcks -= 1
+                lock.unlock()
+                cont.resume()
+                return
+            }
             ackWaiters.append(cont)
             lock.unlock()
         }
     }
 
-    /// 对方确认收到一个 WRTE 块。
+    /// 对方确认收到一个 WRTE 块。没人等就先数着，等的人来了直接扣掉。
     func ackReceived() {
         lock.lock()
-        guard !ackWaiters.isEmpty else { lock.unlock(); return }
-        let cont = ackWaiters.removeFirst()
+        if !ackWaiters.isEmpty {
+            let cont = ackWaiters.removeFirst()
+            lock.unlock()
+            cont.resume()
+            return
+        }
+        pendingAcks += 1
         lock.unlock()
-        cont.resume()
     }
 
     /// 收到对方发来的一个数据块。
@@ -596,31 +640,39 @@ final class ADBConnection: @unchecked Sendable {
     /// 光等关流会一直卡住，所以：
     /// - stopWhen：输出一满足条件就停，不等盒子关流；
     /// - timeout：超过时间还没完就自己关流，返回已收到的输出。
+    /// 注意：不能用 withTimeout 包着读——读卡在 readChunk 里时，
+    /// 超时任务取消不掉它（任务组会一直等那个读完），超时就永远不触发，
+    /// 界面一直转圈。实测过：旧写法 8 秒都没返回。所以这里超时任务
+    /// 直接关流，关流会把卡住的读放出来（closeStream 会恢复等待者）。
     func shell(_ command: String, timeout: TimeInterval = 30, stopWhen: ((String) -> Bool)? = nil) async throws -> String {
         let stream = try await open("shell:\(command)")
-        var out = Data()
-        do {
-            out = try await withTimeout(seconds: timeout) {
-                var collected = Data()
+        let collected = CollectedData()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
                 while let chunk = try await stream.readChunk() {
                     collected.append(chunk)
-                    if let stop = stopWhen, stop(String(decoding: collected, as: UTF8.self)) {
+                    if let stop = stopWhen, stop(collected.string) {
                         break
                     }
                 }
-                return collected
             }
-        } catch {
-            // 超时：不等盒子关流了；其它错误（流断了等）照常抛出去。
-            if case ADBError.timeout = error {
-                // fall through：自己关流，返回已收到的输出（超时时为空）。
-            } else {
-                try? await stream.close()
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    await stream.close()
+                } catch {
+                    // 读完了才被取消，不用管。
+                }
+            }
+            do {
+                _ = try await group.next()
+            } catch {
+                group.cancelAll()
                 throw error
             }
+            group.cancelAll()
         }
-        try? await stream.close()
-        return String(decoding: out, as: UTF8.self)
+        return collected.string
     }
 
     /// 把文字发到电视上：在电视上先点开要输入的地方（比如搜索框），再发。
@@ -663,7 +715,9 @@ final class ADBConnection: @unchecked Sendable {
         let out = try await shell("pm install -r \(remotePath)", timeout: 180) {
             $0.contains("Success") || $0.contains("Failure")
         }
-        _ = try? await shell("rm \(remotePath)", timeout: 10)
+        // 清理盒子上的临时 APK：不等它回——有的盒子这条命令也不关流，
+        // 等它会让界面在装好之后又卡一阵。后台慢慢删，删不掉也不影响。
+        Task { _ = try? await shell("rm \(remotePath)", timeout: 10) }
         guard out.contains("Success") else {
             if out.contains("Failure") {
                 throw ADBError.installFailed(out.trimmingCharacters(in: .whitespacesAndNewlines))

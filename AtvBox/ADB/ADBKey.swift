@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -49,6 +50,27 @@ final class ADBKeyManager {
         return OSStatus(CFErrorGetCode(cfError))
     }
 
+    /// 钥匙备份在 UserDefaults 里的键。
+    private static let backupDefaultsKey = "com.atvbox.adbkey.b64"
+
+    /// 从 DER 数据里导一把私钥，导不进返回 nil。
+    /// 两种写法都试一次：有的系统版本带 kSecAttrKeySizeInBits 导不进，
+    /// 去掉就能导；导不进钥匙就存不住，下次启动会换一把，电视又要弹授权框。
+    private func importKey(_ data: Data) -> SecKey? {
+        guard !data.isEmpty else { return nil }
+        var error: Unmanaged<CFError>?
+        let base: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+        ]
+        var withSize = base
+        withSize[kSecAttrKeySizeInBits as String] = 2048
+        if let key = SecKeyCreateWithData(data as CFData, withSize as CFDictionary, &error) {
+            return key
+        }
+        return SecKeyCreateWithData(data as CFData, base as CFDictionary, &error)
+    }
+
     /// 取出或生成私钥：先读文件里的，没有就新生成一把并存文件。
     func privateKey() throws -> SecKey {
         if let key = cachedPrivateKey { return key }
@@ -56,20 +78,20 @@ final class ADBKeyManager {
         // 1. 文件里有就导进来。
         if let url = keyFileURL,
            let data = try? Data(contentsOf: url),
-           !data.isEmpty {
-            var error: Unmanaged<CFError>?
-            let attrs: [String: Any] = [
-                kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
-                kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-                kSecAttrKeySizeInBits as String: 2048,
-            ]
-            if let key = SecKeyCreateWithData(
-                data as CFData, attrs as CFDictionary, &error) {
-                cachedPrivateKey = key
-                return key
-            }
-            // 文件坏了就删掉，重新生成一把（不然每次启动都卡在这）。
-            try? FileManager.default.removeItem(at: url)
+           let key = importKey(data) {
+            cachedPrivateKey = key
+            return key
+        }
+        // 文件坏了就删掉，重新生成一把（不然每次启动都卡在这）。
+        if let url = keyFileURL { try? FileManager.default.removeItem(at: url) }
+
+        // 1b. 文件没有或写不进去时，试试 UserDefaults 里备份的那把。
+        // 钥匙丢了电视就再弹一次授权框，所以多存一份更稳。
+        if let b64 = UserDefaults.standard.string(forKey: Self.backupDefaultsKey),
+           let data = Data(base64Encoded: b64),
+           let key = importKey(data) {
+            cachedPrivateKey = key
+            return key
         }
 
         // 2. 新生成一把（不进钥匙串，只放内存）。
@@ -85,16 +107,32 @@ final class ADBKeyManager {
         }
         cachedPrivateKey = key
 
-        // 3. 导出私钥存文件，下次启动直接用同一把（盒子认得，不用重新授权）。
+        // 3. 导出私钥存起来，下次启动直接用同一把（盒子认得，不用重新授权）。
+        // 两边都存：文件和 UserDefaults 各一份，互为备份——有的环境写文件会失败。
+        // 注意 UserDefaults 那份不能绑在文件后面：文件路径拿不到时也要存，
+        // 不然钥匙丢了，下次启动会换一把，电视又要弹授权框。
         // 导出失败也不影响这次连接，只是下次启动会换一把，电视再弹一次授权框。
-        if let url = keyFileURL,
-           let exported = SecKeyCopyExternalRepresentation(key, &error) {
-            let dir = url.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
-            try? (exported as Data).write(to: url, options: .atomic)
+        if let exported = SecKeyCopyExternalRepresentation(key, &error) {
+            let data = exported as Data
+            UserDefaults.standard.set(
+                data.base64EncodedString(),
+                forKey: Self.backupDefaultsKey)
+            if let url = keyFileURL {
+                let dir = url.deletingLastPathComponent()
+                try? FileManager.default.createDirectory(
+                    at: dir, withIntermediateDirectories: true)
+                try? data.write(to: url, options: .atomic)
+            }
         }
         return key
+    }
+
+    /// 钥匙指纹：公钥 SHA-256 的前 8 位，用来确认钥匙有没有换。
+    /// 显示在详情页最下面——两次打开指纹一样，说明钥匙存住了，电视就不会再弹授权框。
+    var keyFingerprint: String {
+        guard let pub = try? publicKeyString() else { return "未知" }
+        let hash = SHA256.hash(data: Data(pub.utf8))
+        return hash.prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
     /// 用 SHA1 + PKCS#1 v1.5 给 20 字节的 token 签名。
