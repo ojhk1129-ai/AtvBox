@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 电视遥控器：从详情页右上角拉出来的侧边面板。
+/// 电视遥控器：从详情页左边滑出来的半透明面板（照 OK影视台单那个样式）。
 /// 方向键、确定、返回、主页、菜单、音量、电源，走 ADB input keyevent。
 struct RemoteControlView: View {
     /// 当前连接（nil 时按钮禁用）。
@@ -12,10 +12,11 @@ struct RemoteControlView: View {
             HStack {
                 Text("遥控器")
                     .font(.headline)
+                    .foregroundColor(.white)
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark")
-                        .foregroundColor(.secondary)
+                        .foregroundColor(.white.opacity(0.7))
                 }
             }
 
@@ -53,12 +54,12 @@ struct RemoteControlView: View {
             Spacer()
             Text("点一下发一个按键")
                 .font(.footnote)
-                .foregroundColor(.secondary)
+                .foregroundColor(.white.opacity(0.6))
         }
         .padding(20)
         .frame(width: 280)
         .frame(maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        .background(Color.black.opacity(0.75))
     }
 
     private func keyButton(systemImage: String, label: String, code: Int, tint: Color? = nil, prominent: Bool = false) -> some View {
@@ -72,8 +73,8 @@ struct RemoteControlView: View {
                     .font(.caption)
             }
             .frame(width: prominent ? 72 : 64, height: prominent ? 72 : 64)
-            .background(tint ?? Color(.secondarySystemBackground))
-            .foregroundColor(tint == nil ? .primary : .white)
+            .background(prominent ? Color.blue : (tint ?? Color.white.opacity(0.18)))
+            .foregroundColor(.white)
             .clipShape(Circle())
         }
         .disabled(connection == nil)

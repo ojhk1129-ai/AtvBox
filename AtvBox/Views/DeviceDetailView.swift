@@ -8,6 +8,7 @@ struct DeviceDetailView: View {
     let device: TVDevice
 
     @EnvironmentObject private var store: DeviceStore
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var connection: ADBConnection?
     @State private var statusText = "正在连接…"
@@ -21,6 +22,9 @@ struct DeviceDetailView: View {
     @State private var userDisconnected = false
     @State private var reconnectAttempts = 0
     private let maxReconnectAttempts = 5
+    /// 上次连接是卡在电视授权上（没点允许/超时）：别再循环重连，
+    /// 不然每次重连都要等 60 秒握手超时，界面一直转圈。
+    @State private var authFailed = false
 
     @State private var installPercent: Double?
     @State private var installProgress = ""
@@ -118,7 +122,7 @@ struct DeviceDetailView: View {
             }
 
             Section {
-                Text("第一次连接时，电视上会弹出“允许 USB 调试吗？”的窗口，请在电视上点“允许”。之后再连就不用点了（重装 App 会换钥匙，要再点一次）。打开 App 会自动连上次的盒子。\n\n扫一扫：电视上显示二维码时（比如传文字页面），扫一下就在系统浏览器里打开那个页面，粘贴文字点发送，中文也能发到电视上。右上角的电视图标是遥控器，拉出来就能用。")
+                Text("第一次连接时，电视上会弹出“允许 USB 调试吗？”的窗口，请在电视上点“允许”。之后再连就不用点了（重装 App 会换钥匙，要再点一次）。打开 App 会自动连上次的盒子。\n\n扫一扫：电视上显示二维码时（比如传文字页面），扫一下就在系统浏览器里打开那个页面，粘贴文字点发送，中文也能发到电视上。遥控器：从屏幕左边往右滑，或者点左边的小标签，就能拉出来；半透明的，点外面或往左拉就收回去。\n\n钥匙指纹：\(ADBKeyManager.shared.keyFingerprint)（两次打开一样，说明钥匙存住了）")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -127,10 +131,6 @@ struct DeviceDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button(action: { withAnimation { showingRemote = true } }) {
-                    Image(systemName: "tv")
-                }
-                .disabled(!isConnected)
                 if isConnected {
                     Button("断开") { disconnect() }
                 } else if !isConnecting {
@@ -157,25 +157,60 @@ struct DeviceDetailView: View {
                 onCancel: { showingScanner = false }
             )
         }
-        // 遥控器：从右上角拉出来的侧边面板，点外面或往右拉就收回去。
-        .overlay(alignment: .trailing) {
+        // 遥控器：从左边滑出来的半透明面板，点外面或往左拉就收回去。
+        // 打开方式：从屏幕左边缘往右滑，或者点左边的小标签。
+        .overlay(alignment: .leading) {
             if showingRemote {
-                ZStack(alignment: .trailing) {
+                ZStack(alignment: .leading) {
                     Color.black.opacity(0.3)
                         .ignoresSafeArea()
                         .onTapGesture { withAnimation { showingRemote = false } }
                     RemoteControlView(connection: connection) {
                         withAnimation { showingRemote = false }
                     }
-                    .transition(.move(edge: .trailing))
+                    .transition(.move(edge: .leading))
                     .gesture(
                         DragGesture()
                             .onEnded { value in
-                                if value.translation.width > 80 {
+                                if value.translation.width < -80 {
                                     withAnimation { showingRemote = false }
                                 }
                             }
                     )
+                }
+            }
+        }
+        // 左边缘往右滑，拉出遥控器。
+        .overlay(alignment: .leading) {
+            if !showingRemote && isConnected {
+                Color.clear
+                    .frame(width: 20)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture()
+                            .onEnded { value in
+                                if value.translation.width > 60 {
+                                    withAnimation { showingRemote = true }
+                                }
+                            }
+                    )
+            }
+        }
+        // 左边的小标签：点一下拉出遥控器。
+        .overlay(alignment: .leading) {
+            if !showingRemote && isConnected {
+                Button(action: { withAnimation { showingRemote = true } }) {
+                    VStack(spacing: 4) {
+                        Image(systemName: "chevron.right")
+                        Text("遥控器")
+                    }
+                    .font(.caption)
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 6)
+                    .background(Color.black.opacity(0.55))
+                    .foregroundColor(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
             }
         }
@@ -190,6 +225,16 @@ struct DeviceDetailView: View {
         .onDisappear {
             disconnect()
         }
+        // 手机黑屏/切后台会断开 socket，回来前台时自动再连一次
+        // （光靠断开通知不够：锁屏时重连的几次机会可能已经用完了，
+        // 回来也不会再触发）。只在“以前连上过、现在断了”时连。
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active, wasConnected, !isConnected, !isConnecting, !userDisconnected {
+                reconnectAttempts = 0
+                authFailed = false
+                connect(reconnecting: true)
+            }
+        }
     }
 
     // MARK: - 连接与自动重连
@@ -198,6 +243,7 @@ struct DeviceDetailView: View {
         isConnecting = true
         isConnected = false
         userDisconnected = false
+        authFailed = false
         errorMessage = nil
         statusText = reconnecting ? "连接断了，正在重连…" : "正在连接…"
         let conn = ADBConnection(host: device.host)
@@ -210,6 +256,7 @@ struct DeviceDetailView: View {
                     isConnecting = false
                     wasConnected = true
                     reconnectAttempts = 0
+                    authFailed = false
                     statusText = "已连接到 \(conn.deviceName)"
                     store.markConnected(device)
                 }
@@ -217,7 +264,17 @@ struct DeviceDetailView: View {
                 await MainActor.run {
                     isConnected = false
                     isConnecting = false
-                    errorMessage = error.localizedDescription
+                    // 卡在电视授权上：别再自动重连（每次重连都要等 60 秒握手超时，
+                    // 界面一直转圈），直接告诉用户去电视上点允许。
+                    if case ADBError.authTimeout = error {
+                        authFailed = true
+                        errorMessage = "请在电视上点“允许 USB 调试”，并勾上“一律允许”，下次就不用再点了"
+                    } else if case ADBError.authFailed = error {
+                        authFailed = true
+                        errorMessage = "授权失败，请在电视上点“允许 USB 调试”，并勾上“一律允许”"
+                    } else {
+                        errorMessage = error.localizedDescription
+                    }
                 }
             }
         }
@@ -233,8 +290,10 @@ struct DeviceDetailView: View {
 
     /// 连接断开的通知：只有“连上过、不是主动断开”才自动重连，
     /// 最多 5 次，每次隔 2 秒；5 次都失败就停下来让用户点重连。
+    /// 卡在电视授权上（authFailed）不重连：每次重连都要等 60 秒握手超时，
+    /// 界面一直转圈，等用户去电视上点了允许再手动重连。
     private func handleDisconnect() {
-        guard wasConnected, !userDisconnected else { return }
+        guard wasConnected, !userDisconnected, !authFailed else { return }
         guard reconnectAttempts < maxReconnectAttempts else {
             isConnected = false
             isConnecting = false
