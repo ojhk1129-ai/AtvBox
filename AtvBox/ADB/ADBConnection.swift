@@ -32,16 +32,87 @@ enum ADBError: Error, LocalizedError {
 }
 
 /// 带超时的异步执行：超时后抛 ADBError.timeout。
-func withTimeout<T>(seconds: TimeInterval, operation: @Sendable @escaping () async throws -> T) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask { try await operation() }
-        group.addTask {
-            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            throw ADBError.timeout
+func withTimeout<T>(seconds: TimeInterval, onTimeout: (@Sendable () -> Void)? = nil,
+                   operation: @Sendable @escaping () async throws -> T) async throws -> T {
+    // 不能用 TaskGroup 实现：TaskGroup 退出前要等所有子任务结束，
+    // 而 operation 里卡在 withCheckedThrowingContinuation（等 TCP 就绪、
+    // 等读数据）时根本不响应取消，超时就永远不返回——切后台回来
+    // 一直转圈“正在重连…”就是这个。这里谁先到用谁，超时直接返回，
+    // 再用 onTimeout 把卡住的连接关掉，让残留的子任务自己收尾。
+    let race = TimeoutRace<T>()
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+            race.setContinuation(cont)
+            let work = Task {
+                do {
+                    let value = try await operation()
+                    race.finish(.success(value))
+                } catch {
+                    race.finish(.failure(error))
+                }
+            }
+            race.setWork(work)
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if race.finish(.failure(ADBError.timeout)) {
+                    work.cancel()
+                    onTimeout?()
+                }
+            }
         }
-        guard let result = try await group.next() else { throw ADBError.timeout }
-        group.cancelAll()
-        return result
+    } onCancel: {
+        if race.finish(.failure(CancellationError())) {
+            race.cancelWork()
+            onTimeout?()
+        }
+    }
+}
+
+/// withTimeout 的“谁先到”裁判：只让第一个结果 resume。
+final class TimeoutRace<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var pending: Result<T, Error>?
+    private var done = false
+    private var work: Task<Void, Never>?
+
+    func setContinuation(_ cont: CheckedContinuation<T, Error>) {
+        lock.lock()
+        if let result = pending {
+            pending = nil
+            lock.unlock()
+            cont.resume(with: result)
+            return
+        }
+        continuation = cont
+        lock.unlock()
+    }
+
+    func setWork(_ task: Task<Void, Never>) {
+        lock.lock(); work = task; lock.unlock()
+    }
+
+    func cancelWork() {
+        lock.lock(); let w = work; lock.unlock()
+        w?.cancel()
+    }
+
+    /// 返回 true 表示这次是第一个结果。
+    @discardableResult
+    func finish(_ result: Result<T, Error>) -> Bool {
+        lock.lock()
+        guard !done else { lock.unlock(); return false }
+        done = true
+        if let cont = continuation {
+            continuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        } else {
+            // 取消比 continuation 先到：先存着，setContinuation 时再交出去。
+            pending = result
+            lock.unlock()
+        }
+        return true
     }
 }
 
@@ -297,7 +368,11 @@ final class ADBConnection: @unchecked Sendable {
         connection = nwConn
 
         // 等 TCP 就绪（最多 10 秒）。
-        try await withTimeout(seconds: 10) {
+        do {
+        try await withTimeout(seconds: 10, onTimeout: { [weak self] in
+            self?.resolveReady(.failure(ADBError.timeout))
+            nwConn.cancel()
+        }) {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 self.lock.lock()
                 self.readyContinuation = cont
@@ -311,6 +386,10 @@ final class ADBConnection: @unchecked Sendable {
                         self.resolveReady(.failure(ADBError.connectionFailed(error.localizedDescription)))
                     case .cancelled:
                         self.resolveReady(.failure(ADBError.connectionFailed("连接已取消")))
+                    case .waiting(let error):
+                        // 刚从后台回来、WiFi 还没恢复时会进 waiting，
+                        // 不报错也不就绪；直接当失败，交给页面过几秒再重连。
+                        self.resolveReady(.failure(ADBError.connectionFailed(error.localizedDescription)))
                     default:
                         break
                     }
@@ -318,11 +397,18 @@ final class ADBConnection: @unchecked Sendable {
                 nwConn.start(queue: self.queue)
             }
         }
+        } catch {
+            disconnect()
+            throw error
+        }
 
         startPump()
 
         do {
-            try await withTimeout(seconds: handshakeTimeout) {
+            try await withTimeout(seconds: handshakeTimeout, onTimeout: { [weak self] in
+                // 关掉连接，卡在 readMessage 里的等待会被 connectionClosed 唤醒。
+                self?.disconnect()
+            }) {
                 try await self.performHandshake()
             }
         } catch {
@@ -464,6 +550,7 @@ final class ADBConnection: @unchecked Sendable {
         guard !cleanupDone else { lock.unlock(); return }
         cleanupDone = true
         closed = true
+        let wasUp = _isConnected
         _isConnected = false
         let waiters = readWaiters; readWaiters.removeAll()
         let opens = pendingOpen; pendingOpen.removeAll()
@@ -472,7 +559,11 @@ final class ADBConnection: @unchecked Sendable {
         for w in waiters { w.continuation.resume(throwing: error) }
         for (_, cont) in opens { cont.resume(throwing: error) }
         for (_, stream) in allStreams { stream.closeStream() }
-        NotificationCenter.default.post(name: Self.didDisconnectNotification, object: self)
+        // 只有真正连上过的连接断了才发通知；连接/握手失败由 connect() 抛错，
+        // 页面自己处理，不然失败一次就多触发一轮重连，互相打架。
+        if wasUp {
+            NotificationCenter.default.post(name: Self.didDisconnectNotification, object: self)
+        }
     }
 
     private func readExactly(_ count: Int) async throws -> Data {
@@ -622,7 +713,13 @@ final class ADBConnection: @unchecked Sendable {
         lock.unlock()
 
         do {
-            let remoteId: UInt32 = try await withTimeout(seconds: 15) {
+            let remoteId: UInt32 = try await withTimeout(seconds: 15, onTimeout: { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                let c = self.pendingOpen.removeValue(forKey: localId)
+                self.lock.unlock()
+                c?.resume(throwing: ADBError.timeout)
+            }) {
                 try await withCheckedThrowingContinuation { (cont: CheckedContinuation<UInt32, Error>) in
                     self.lock.lock()
                     self.pendingOpen[localId] = cont
