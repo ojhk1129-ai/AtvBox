@@ -359,7 +359,19 @@ struct DeviceDetailView: View {
         isInstalling = true
         installPercent = 0
         installProgress = "正在上传 0%"
-        Task { await performInstall(fileURL: url, connection: conn) }
+        // 安装期间不让手机自动锁屏：锁屏后 App 被挂起，socket 卡住，
+        // 电视装好了手机也收不到结果，会一直显示“正在安装…”。
+        UIApplication.shared.isIdleTimerDisabled = true
+        // 万一用户切走，向系统多要一点后台时间把当前这步做完。
+        let bg = BackgroundTaskHolder()
+        bg.begin()
+        Task {
+            await performInstall(fileURL: url, connection: conn)
+            await MainActor.run {
+                UIApplication.shared.isIdleTimerDisabled = false
+                bg.end()
+            }
+        }
     }
 
     /// 真正跑安装：上传带百分比，传完 pm install，完事删临时文件。
@@ -425,5 +437,23 @@ struct DeviceDetailView: View {
     private func showNotice(_ text: String) {
         notice = text
         showingNotice = true
+    }
+}
+
+/// 包一层后台任务 id：闭包里直接改捕获的 var 在并发代码里会编译报错。
+/// 只在主线程用。
+final class BackgroundTaskHolder: @unchecked Sendable {
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    func begin() {
+        id = UIApplication.shared.beginBackgroundTask(withName: "install") { [weak self] in
+            self?.end()
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }
