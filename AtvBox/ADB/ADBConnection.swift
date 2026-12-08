@@ -76,13 +76,15 @@ final class ADBStream: @unchecked Sendable {
         self.connection = connection
     }
 
-    /// 发数据：按对方协商的包大小切块发，最多 8 块不等回执一起发，
-    /// 再补等回执——以前一块一等，一个来回才发一块，传大 APK 很慢。
+    /// 发数据：按对方协商的包大小切块发，每块等到 OKAY 回执再发下一块。
+    /// ADB 协议（没协商 delayed-ack 时）规定：一个 WRTE 没收到 OKAY 前
+    /// 不能再发下一个。以前一次连发 5 块/8 块，老盒子的 adbd 会乱，
+    /// 上传偶尔卡死不动；一块一等（v7 的做法）是协议要求，最稳。
     /// 注意 OKAY 可能比等它的任务先到，所以收到的回执要数着
     /// （pendingAcks），不能像以前那样没人等就直接丢掉。
     func write(_ data: Data) async throws {
         let maxChunk = Int(min(ADB.maxData, connection?.peerMaxData ?? ADB.maxData))
-        let window = 8
+        let window = 1
         var offset = 0
         var inFlight = 0
         while offset < data.count {
@@ -225,7 +227,10 @@ final class ADBStream: @unchecked Sendable {
 
     /// 主动关闭流：发 CLSE。
     func close() async {
-        if let conn = connection {
+        lock.lock()
+        let alreadyClosed = isClosed
+        lock.unlock()
+        if !alreadyClosed, let conn = connection {
             try? await conn.sendMessage(ADBMessage(
                 command: ADB.aClse, arg0: localId, arg1: remoteId, data: Data()))
         }
@@ -374,8 +379,17 @@ final class ADBConnection: @unchecked Sendable {
                     try await sendMessage(ADBMessage(
                         command: ADB.aAuth, arg0: ADB.authRSAPublicKey, arg1: 0,
                         data: pub.adbCString))
+                } else {
+                    // 发过公钥后盒子又发 token：这是在验我们到底有没有
+                    // 这把钥匙的私钥——验过了，盒子才把钥匙存进授权列表，
+                    // 下次连就不用再弹授权框。v8 以前这里什么都不回，
+                    // 盒子验不到，钥匙就存不进去：指纹没变也照弹，
+                    // 电视上点允许也只管当次连接。所以这里再签一次发回去。
+                    let sig = try ADBKeyManager.shared.sign(token: token)
+                    try await sendMessage(ADBMessage(
+                        command: ADB.aAuth, arg0: ADB.authSignature, arg1: 0, data: sig))
                 }
-                // 已经发过公钥还在要 token：说明在等电视上点允许，继续等，外层超时兜底。
+                // 发完还在要 token：说明在等电视上点允许，继续等，外层超时兜底。
             default:
                 continue
             }
@@ -562,6 +576,13 @@ final class ADBConnection: @unchecked Sendable {
             let stream = streams[msg.arg1]
             lock.unlock()
             stream?.deliver(msg.data)
+            // 收到对方的 WRTE 要回一个 OKAY（协议规定），不然对方发满
+            // 一个窗口就停了，大输出会卡住。OKAY 的 arg0 是我们这边的
+            // 流 id（msg.arg1），arg1 是对方的流 id（msg.arg0）。
+            Task { [weak self] in
+                try? await self?.sendMessage(ADBMessage(
+                    command: ADB.aOkay, arg0: msg.arg1, arg1: msg.arg0, data: Data()))
+            }
         case ADB.aClse:
             lock.lock()
             if let cont = pendingOpen.removeValue(forKey: msg.arg1) {
@@ -644,9 +665,12 @@ final class ADBConnection: @unchecked Sendable {
     /// 超时任务取消不掉它（任务组会一直等那个读完），超时就永远不触发，
     /// 界面一直转圈。实测过：旧写法 8 秒都没返回。所以这里超时任务
     /// 直接关流，关流会把卡住的读放出来（closeStream 会恢复等待者）。
+    /// 外面的任务被取消时（比如安装时轮询先拿到了结果），也直接关流，
+    /// 不然卡在 readChunk 里的读永远不返回，外面的任务组也就一直等着。
     func shell(_ command: String, timeout: TimeInterval = 30, stopWhen: ((String) -> Bool)? = nil) async throws -> String {
         let stream = try await open("shell:\(command)")
         let collected = CollectedData()
+        try await withTaskCancellationHandler {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 while let chunk = try await stream.readChunk() {
@@ -672,6 +696,11 @@ final class ADBConnection: @unchecked Sendable {
             }
             group.cancelAll()
         }
+        } onCancel: {
+            Task { await stream.close() }
+        }
+        // 读完（或 stopWhen 满足提前停）后把流关掉，别让盒子那边一直挂着。
+        await stream.close()
         return collected.string
     }
 
@@ -705,26 +734,70 @@ final class ADBConnection: @unchecked Sendable {
 
     /// 安装 APK：先传到盒子 /data/local/tmp/，再 pm install。
     /// progress：上传进度 0...1（传完后装包那步不计在内）。
-    /// pm install 一回 "Success"/"Failure" 就停，不等盒子关流
-    /// （有的盒子装完迟迟不关流，手机会一直卡在“正在安装…”）；
-    /// 180 秒还没回音就当超时，电视上可能已经装好了。
+    ///
+    /// 为什么电视装好了手机还一直显示“正在安装…”：以前只靠 pm install
+    /// 那条 shell 流把 “Success” 送回来，这条流一出问题（盒子不回、
+    /// 手机锁屏/切后台时 socket 卡住）就只能干等 600 秒超时。
+    /// 现在 pm install 的输出同时写进盒子上的日志文件，另外每 3 秒用
+    /// 一条新的短命令读一次日志。两边谁先看到 Success/Failure/结束标记
+    /// 就算装完，马上返回，另一边自动取消。
+    /// 盒子上的文件名固定为 atvbox_install.apk：原文件名带空格、括号、
+    /// 中文时，不加引号的 pm install 命令会被 shell 拆开而失败。
     func install(apkURL: URL, progress: ((Double) -> Void)? = nil) async throws -> String {
-        let fileName = apkURL.lastPathComponent
-        let remotePath = "/data/local/tmp/\(fileName)"
+        let remotePath = "/data/local/tmp/atvbox_install.apk"
+        let logPath = "/data/local/tmp/atvbox_install.log"
         try await push(localURL: apkURL, remotePath: remotePath, progress: progress)
-        let out = try await shell("pm install -r \(remotePath)", timeout: 180) {
-            $0.contains("Success") || $0.contains("Failure")
+
+        let doneMarker = "ATVBOX_EXIT="
+        let isFinished: @Sendable (String) -> Bool = {
+            $0.contains("Success") || $0.contains("Failure") || $0.contains(doneMarker)
         }
-        // 清理盒子上的临时 APK：不等它回——有的盒子这条命令也不关流，
-        // 等它会让界面在装好之后又卡一阵。后台慢慢删，删不掉也不影响。
-        Task { _ = try? await shell("rm \(remotePath)", timeout: 10) }
-        guard out.contains("Success") else {
-            if out.contains("Failure") {
-                throw ADBError.installFailed(out.trimmingCharacters(in: .whitespacesAndNewlines))
+        let installCommand = "rm -f \(logPath); pm install -r \(remotePath) > \(logPath) 2>&1; "
+            + "echo \(doneMarker)$? >> \(logPath); cat \(logPath)"
+
+        let out: String = try await withThrowingTaskGroup(of: String?.self) { group in
+            // 1. 真正装包的那条流（最多等 600 秒：这盒子装大包很慢）。
+            group.addTask {
+                try await self.shell(installCommand, timeout: 600, stopWhen: isFinished)
             }
-            throw ADBError.installFailed("电视上可能已经装好了，但手机没收到安装完成的回执，请在电视上检查一下")
+            // 2. 每 3 秒读一次日志兜底；连接断了就不读了。
+            group.addTask {
+                let deadline = Date().addingTimeInterval(600)
+                while Date() < deadline {
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                    if let log = try? await self.shell("cat \(logPath) 2>/dev/null", timeout: 8),
+                       isFinished(log) {
+                        return log
+                    }
+                    if !self.isConnected { return nil }
+                }
+                return nil
+            }
+            var best = ""
+            for try await result in group {
+                guard let result = result else { continue }
+                if isFinished(result) { best = result; break }
+                if best.isEmpty { best = result }
+            }
+            group.cancelAll()
+            return best
         }
-        return out
+
+        // 清理盒子上的临时文件：不等它回，后台慢慢删，删不掉也不影响。
+        Task { _ = try? await self.shell("rm -f \(remotePath) \(logPath)", timeout: 10) }
+
+        let text = out.replacingOccurrences(of: "\(doneMarker)0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if out.contains("Success") || (out.contains("\(doneMarker)0") && !out.contains("Failure")) {
+            return text.isEmpty ? "Success" : text
+        }
+        if out.contains("Failure") || out.contains(doneMarker) {
+            throw ADBError.installFailed(text.isEmpty ? "未知错误" : text)
+        }
+        if !isConnected {
+            throw ADBError.installFailed("安装过程中和盒子的连接断了，请在电视上看一下是否已经装好")
+        }
+        throw ADBError.installFailed("电视上可能已经装好了，但手机没收到安装完成的回执，请在电视上检查一下")
     }
 
     /// 卸载应用。
@@ -807,9 +880,9 @@ final class ADBConnection: @unchecked Sendable {
                 throw ADBError.streamFailed(resp.message.isEmpty ? "推送文件失败" : resp.message)
             }
         } catch {
-            try? await stream.close()
+            await stream.close()
             throw error
         }
-        try await stream.close()
+        await stream.close()
     }
 }
