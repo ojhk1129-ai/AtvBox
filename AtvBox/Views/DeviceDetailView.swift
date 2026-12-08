@@ -25,6 +25,8 @@ struct DeviceDetailView: View {
     /// 上次连接是卡在电视授权上（没点允许/超时）：别再循环重连，
     /// 不然每次重连都要等 60 秒握手超时，界面一直转圈。
     @State private var authFailed = false
+    /// 切后台时申请的后台时间，回前台时还掉。
+    @State private var backgroundHolder = BackgroundTaskHolder()
 
     @State private var installPercent: Double?
     @State private var installProgress = ""
@@ -216,7 +218,10 @@ struct DeviceDetailView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: showingRemote)
         .onReceive(NotificationCenter.default.publisher(
-            for: ADBConnection.didDisconnectNotification)) { _ in
+            for: ADBConnection.didDisconnectNotification)) { note in
+            // 只理当前这条连接的断开；旧连接（重连时换下来的）断了不管，
+            // 不然旧连接的通知会把正在进行的新连接打断。
+            guard let conn = note.object as? ADBConnection, conn === connection else { return }
             handleDisconnect()
         }
         .onAppear {
@@ -225,33 +230,76 @@ struct DeviceDetailView: View {
         .onDisappear {
             disconnect()
         }
-        // 手机黑屏/切后台会断开 socket，回来前台时自动再连一次
-        // （光靠断开通知不够：锁屏时重连的几次机会可能已经用完了，
-        // 回来也不会再触发）。只在“以前连上过、现在断了”时连。
+        // 切后台不断开：申请后台时间让连接多撑一会儿。iOS 不允许普通 App
+        // 在后台一直挂着网络，后台久了 socket 可能被系统收走——回到前台时
+        // 先悄悄 ping 一下盒子，还活着就照常用；死了就后台静默重连，
+        // 界面保持原样，不用手动点断开/重连。
         .onChange(of: scenePhase) { newPhase in
-            if newPhase == .active, wasConnected, !isConnected, !isConnecting, !userDisconnected {
-                reconnectAttempts = 0
-                authFailed = false
-                connect(reconnecting: true)
+            switch newPhase {
+            case .background:
+                if isConnected { backgroundHolder.begin() }
+            case .active:
+                backgroundHolder.end()
+                resumeFromBackground()
+            default:
+                break
             }
+        }
+    }
+
+    /// 回到前台：连着就 ping 一下（3 秒内没回就当已断，静默重连）；
+    /// 本来就断了就直接重连。
+    private func resumeFromBackground() {
+        guard !userDisconnected else { return }
+        if isConnected, let conn = connection {
+            Task {
+                let alive: Bool
+                do {
+                    let out = try await withTimeout(seconds: 3) {
+                        try await conn.shell("echo atvbox_ping", timeout: 3)
+                    }
+                    alive = out.contains("atvbox_ping")
+                } catch {
+                    alive = false
+                }
+                await MainActor.run {
+                    guard !alive, connection === conn, !userDisconnected else { return }
+                    reconnectAttempts = 0
+                    authFailed = false
+                    connect(reconnecting: true, silent: true)
+                }
+            }
+        } else if wasConnected, !isConnecting {
+            reconnectAttempts = 0
+            authFailed = false
+            connect(reconnecting: true, silent: true)
         }
     }
 
     // MARK: - 连接与自动重连
 
-    private func connect(reconnecting: Bool = false) {
+    /// silent：回前台的静默重连，界面不显示“断了”，连上前按钮先禁用。
+    private func connect(reconnecting: Bool = false, silent: Bool = false) {
         isConnecting = true
         isConnected = false
         userDisconnected = false
         authFailed = false
         errorMessage = nil
-        statusText = reconnecting ? "连接断了，正在重连…" : "正在连接…"
+        statusText = silent ? "正在恢复连接…" : (reconnecting ? "连接断了，正在重连…" : "正在连接…")
         let conn = ADBConnection(host: device.host)
+        // 换下旧连接（可能是卡住的半截连接），先置空再关，它的断开通知会被忽略。
+        let old = connection
         connection = conn
+        old?.disconnect()
         Task {
             do {
                 try await conn.connect()
                 await MainActor.run {
+                    // 期间用户点了断开/又发起了新连接：这条作废。
+                    guard connection === conn else {
+                        conn.disconnect()
+                        return
+                    }
                     isConnected = true
                     isConnecting = false
                     wasConnected = true
@@ -262,6 +310,7 @@ struct DeviceDetailView: View {
                 }
             } catch {
                 await MainActor.run {
+                    guard connection === conn else { return }
                     isConnected = false
                     isConnecting = false
                     // 卡在电视授权上：别再自动重连（每次重连都要等 60 秒握手超时，
@@ -272,6 +321,9 @@ struct DeviceDetailView: View {
                     } else if case ADBError.authFailed = error {
                         authFailed = true
                         errorMessage = "授权失败，请在电视上点“允许 USB 调试”，并勾上“一律允许”"
+                    } else if reconnecting, wasConnected, !userDisconnected {
+                        // 重连失败（比如 WiFi 刚恢复）：按退避规则再试几次。
+                        handleDisconnect()
                     } else {
                         errorMessage = error.localizedDescription
                     }
@@ -282,8 +334,9 @@ struct DeviceDetailView: View {
 
     private func disconnect() {
         userDisconnected = true
-        connection?.disconnect()
+        let old = connection
         connection = nil
+        old?.disconnect()
         isConnected = false
         isConnecting = false
     }
@@ -294,8 +347,11 @@ struct DeviceDetailView: View {
     /// 界面一直转圈，等用户去电视上点了允许再手动重连。
     private func handleDisconnect() {
         guard wasConnected, !userDisconnected, !authFailed else { return }
+        // 之前这里没把 isConnected 置成 false：2 秒后的
+        // “guard !isConnected” 直接 return，永远不重连，界面一直转圈，
+        // 右上角还显示“断开”——得手动点断开才行。就是这个 bug。
+        isConnected = false
         guard reconnectAttempts < maxReconnectAttempts else {
-            isConnected = false
             isConnecting = false
             errorMessage = "连接已断开，请点重连"
             return
@@ -446,7 +502,8 @@ final class BackgroundTaskHolder: @unchecked Sendable {
     private var id: UIBackgroundTaskIdentifier = .invalid
 
     func begin() {
-        id = UIApplication.shared.beginBackgroundTask(withName: "install") { [weak self] in
+        guard id == .invalid else { return }
+        id = UIApplication.shared.beginBackgroundTask(withName: "atvbox") { [weak self] in
             self?.end()
         }
     }
